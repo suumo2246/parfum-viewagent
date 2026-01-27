@@ -3,6 +3,9 @@ import time
 from agents import get_agents
 from PIL import Image
 
+# New: parallel runner
+from agents import run_all_pipelines_parallel_stream
+
 # Page Config
 st.set_page_config(
     page_title="Perfume Visualizer AI",
@@ -50,7 +53,22 @@ with st.sidebar:
     st.header("Status Monitor")
     status_placeholder = st.empty()
     status_placeholder.info(st.session_state.current_status)
-    
+
+    st.divider()
+    st.markdown("### Styles")
+    STYLE_OPTIONS = {
+        "old_master": "Old Master (Renaissance/Baroque)",
+        "art_nouveau": "Art Nouveau (1890-1910)",
+        "minimalist": "Minimalist (Modern)",
+        "surrealist": "Surrealist (1920s-1950s)",
+    }
+    selected_styles = st.multiselect(
+        "Select styles to generate (multiple allowed)",
+        options=list(STYLE_OPTIONS.keys()),
+        default=list(STYLE_OPTIONS.keys()),
+        format_func=lambda k: STYLE_OPTIONS.get(k, k),
+    )
+
     st.divider()
     st.markdown("### System Architecture")
     st.markdown("- **Agent 1**: Prompt Architect (Text → Prompt)")
@@ -72,104 +90,83 @@ def update_status(text):
 
 if generate_btn and perfume_desc:
     st.session_state.processing = True
-    st.session_state.history = [] # Reset history
-    update_status("Initializing Agents...")
-    
-    try:
-        agent1, agent2, agent3 = get_agents()
-        
-        # --- PHASE 1: Agent 1 (Prompting) ---
-        update_status("Agent 1 (Prompt Architect) is thinking...")
-        with st.chat_message("assistant", avatar="📝"):
-            st.write("**Agent 1 Thinking Process:**")
-            log_placeholder_1 = st.empty()
-            
-            thought_log_1, current_prompt = agent1.run(perfume_desc)
-            log_placeholder_1.markdown(thought_log_1)
-            
-            st.success("Initial Prompt Generated!")
-            with st.expander("Show Prompt"):
-                st.code(current_prompt)
+    st.session_state.history = [] # Reset old single-style history
+    if not selected_styles:
+        st.warning("Please select at least one style.")
+        st.session_state.processing = False
+    else:
+        update_status(f"Running {len(selected_styles)} style pipeline(s) in parallel...")
 
-        # Iterate (Max 3 loops)
-        max_iterations = 3
-        
-        for i in range(max_iterations):
-            iteration_label = f"Iteration {i+1}/{max_iterations}"
-            st.markdown(f"### {iteration_label}")
-            update_status(f"Agent 2 Generating Image ({iteration_label})...")
-            
-            # --- PHASE 2: Agent 2 (Generation) ---
-            with st.chat_message("assistant", avatar="🎨"):
-                st.write(f"**Agent 2 Generating Image...**")
-                
-                # Setup columns for side-by-side if history exists to compare? 
-                # For now just show current result
-                
-                # Pass reasoning (thought signature) to Image Generator
-                gen_log, generated_image = agent2.run(current_prompt, reasoning=thought_log_1)
-                
-                if generated_image:
-                    st.image(generated_image, caption=f"Generated Result ({iteration_label})")
-                else:
-                    st.error("Image generation failed.")
-                    st.error(gen_log)
-                    break
-            
-            # --- PHASE 3: Agent 3 (Critique) ---
-            update_status(f"Agent 3 Critiquing ({iteration_label})...")
-            with st.chat_message("assistant", avatar="🧐"):
-                st.write("**Agent 3 Visual Critique:**")
-                log_placeholder_3 = st.empty()
-                
-                thought_log_3, score, revised_prompt_instruction = agent3.run(perfume_desc, current_prompt, generated_image)
-                
-                log_placeholder_3.markdown(thought_log_3)
-                
-                st.markdown(f"**Score: {score}/10**")
-                
-                # Save to history
-                st.session_state.history.append({
-                    "iteration": i+1,
-                    "image": generated_image,
-                    "prompt": current_prompt,
-                    "score": score,
-                    "critique": thought_log_3
-                })
+        try:
+            if selected_styles:
+                max_iterations = 3
+                st.header(f"Results ({len(selected_styles)} Styles)")
+                # Keep stable order
+                master_order = ["old_master", "art_nouveau", "minimalist", "surrealist"]
+                order = [k for k in master_order if k in selected_styles]
+                cols = st.columns(len(order))
 
-                if score >= 8:
-                    st.balloons()
-                    st.success("Target Quality Achieved! Stopping loop.")
-                    update_status("Completed (Success)")
-                    break
-                
-                if i < max_iterations - 1:
-                    if revised_prompt_instruction:
-                        st.info("Agent 3 provided a revised prompt. Improving...")
-                        current_prompt = revised_prompt_instruction # In my agent logic, Agent 3 returns the full new prompt if parsing succeeds
+                # Placeholders per column so we can update as each style completes
+                col_boxes = {}
+                for idx, style_key in enumerate(order):
+                    with cols[idx]:
+                        col_boxes[style_key] = {
+                            "container": st.container(),
+                            "status": st.empty(),
+                            "body": st.empty(),
+                        }
+                        col_boxes[style_key]["status"].info("Queued...")
+
+                # Stream results as each completes
+                completed = 0
+                total = len(order)
+
+                for style_key, r in run_all_pipelines_parallel_stream(
+                    perfume_desc=perfume_desc,
+                    max_iterations=max_iterations,
+                    style_keys=order,
+                ):
+                    completed += 1
+                    label = r.get("label", style_key)
+                    box = col_boxes.get(style_key)
+                    if not box:
+                        continue
+
+                    with box["container"]:
+                        st.subheader(label)
+
+                    if not r.get("ok"):
+                        box["status"].error(f"Failed: {r.get('error', 'Unknown error')}")
+                        box["body"].empty()
                     else:
-                        st.warning("Score low but no revised prompt extracted. Stopping.")
-                        break
-                else:
-                    st.warning("Max iterations reached.")
-                    update_status("Completed (Max Iterations)")
+                        history = r.get("history", [])
+                        if not history:
+                            box["status"].warning("No output")
+                            box["body"].empty()
+                        else:
+                            final = history[-1]
+                            box["status"].success(f"Done (Score: {final['score']}/10)")
+                            with box["body"].container():
+                                st.image(final["image"], caption=f"Final (Score: {final['score']}/10)")
+                                with st.expander("Show iterations / prompts / critiques"):
+                                    for h in history:
+                                        st.markdown(f"### Iteration {h['iteration']} (Score: {h['score']}/10)")
+                                        st.image(h["image"], caption=f"Iter {h['iteration']}")
+                                        st.markdown("**Prompt**")
+                                        st.code(h["prompt"])
+                                        st.markdown("**Critique**")
+                                        st.markdown(h["critique"])
 
-    except Exception as e:
-        st.error(f"An error occurred: {str(e)}")
-        import traceback
-        st.code(traceback.format_exc())
-    
-    st.session_state.processing = False
+                    update_status(f"Completed {completed}/{total} styles")
 
-# Display History / Evolution at the bottom
-if st.session_state.history:
-    st.divider()
-    st.header("Evolution Gallery")
-    
-    cols = st.columns(len(st.session_state.history))
-    for idx, entry in enumerate(st.session_state.history):
-        with cols[idx]:
-            st.image(entry["image"], caption=f"Iter {entry['iteration']} (Score: {entry['score']})")
-            with st.expander("Prompt used"):
-                st.text(entry["prompt"][:100] + "...")
+                update_status("Completed")
+
+        except Exception as e:
+            st.error(f"An error occurred: {str(e)}")
+            import traceback
+            st.code(traceback.format_exc())
+
+        st.session_state.processing = False
+
+# NOTE: Old single-style Evolution Gallery is intentionally left as-is but will not populate now
 
